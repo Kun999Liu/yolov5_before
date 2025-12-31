@@ -1,0 +1,5 @@
+Looking in indexes: https://pypi.tuna.tsinghua.edu.cn/simple
+Requirement already satisfied: onnx in c:\users\dell\anaconda3\envs\yolov5gpuwind\lib\site-packages (1.11.0)
+Requirement already satisfied: typing-extensions>=3.6.2.1 in c:\users\dell\anaconda3\envs\yolov5gpuwind\lib\site-packages (from onnx) (4.2.0)
+Requirement already satisfied: protobuf>=3.12.2 in c:\users\dell\anaconda3\envs\yolov5gpuwind\lib\site-packages (from onnx) (3.20.1)
+Requirement already satisfied: numpy>=1.16.6 in c:\users\dell\anaconda3\envs\yolov5gpuwind\lib\site-packages (from onnx) (1.22.3)
