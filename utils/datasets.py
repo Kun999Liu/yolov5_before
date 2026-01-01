@@ -23,6 +23,7 @@ import torch
 import torch.nn.functional as F
 import yaml
 from PIL import ExifTags, Image, ImageOps
+from osgeo import gdal
 from torch.utils.data import DataLoader, Dataset, dataloader, distributed
 from tqdm.auto import tqdm
 
@@ -32,13 +33,123 @@ from utils.general import (DATASETS_DIR, LOGGER, NUM_THREADS, check_dataset, che
 from utils.torch_utils import torch_distributed_zero_first
 
 # Parameters
-from utils.utils import readTif
+
 
 HELP_URL = 'https://github.com/ultralytics/yolov5/wiki/Train-Custom-Data'
 IMG_FORMATS = 'bmp', 'dng', 'jpeg', 'jpg', 'mpo', 'png', 'tif', 'tiff', 'webp'  # include image suffixes
 VID_FORMATS = 'asf', 'avi', 'gif', 'm4v', 'mkv', 'mov', 'mp4', 'mpeg', 'mpg', 'ts', 'wmv'  # include video suffixes
 BAR_FORMAT = '{l_bar}{bar:10}{r_bar}{bar:-10b}'  # tqdm bar format
 LOCAL_RANK = int(os.getenv('LOCAL_RANK', -1))  # https://pytorch.org/docs/stable/elastic/run.html
+
+
+def read_image(path, mode, **kwargs):
+    """
+    mode="tif"  : 读取tif文件
+    mode="npy"  : 读取npy文件
+    mode="img"  : 读取普通图像(jpg/png等)
+    """
+    '''
+    Args:
+        path: 图像路径
+        mode: 读取模式，tif/npy/img
+        **kwargs: 其他参数
+    '''
+    '''bands: 波段数默认为加载3波段图像'''
+    bands = kwargs.get("bands", 3)
+
+    if mode == "tif":
+        if path.lower().endswith(".tif"):
+            im_width, im_height, im_bands, projection, geotrans, im0 = readTif(path, bands)
+        return im0
+
+    elif mode == "npy":
+        if path.lower().endswith(".npy"):
+            im0 = np.load(path.replace(".tif", ".npy"))
+        return im0
+
+    elif mode == "img":
+        im0 = cv2.imread(path)  # BGR
+        return im0
+
+    else:
+        raise ValueError(f"Unsupported mode: {mode}")
+
+
+def normalize_percentile(img_array):
+    """
+    分波段 2% 线性拉伸 - 专为 YOLO-PI 物理特征设计
+    """
+    bands, h, w = img_array.shape
+    out_img = np.zeros_like(img_array, dtype=np.uint8)
+
+    # 将数据转为 float32 进行计算，避免溢出
+    img_float = img_array.astype(np.float32)
+
+    for i in range(bands):
+        band = img_float[i, :, :]
+
+        # 1. 计算 2% 和 98% 分位点 (剔除异常值)
+        # 这种方法会自动忽略极亮(云)和极暗(阴影)的噪点
+        p2 = np.percentile(band, 2)
+        p98 = np.percentile(band, 98)
+
+        # 2. 拉伸计算
+        # 将 [p2, p98] 映射到 [0, 255]
+        if p98 - p2 == 0:
+            out_img[i, :, :] = 0
+        else:
+            scale = 255.0 / (p98 - p2)
+            band_scaled = (band - p2) * scale
+
+            # 3. 截断并转为 uint8
+            band_clipped = np.clip(band_scaled, 0, 255)
+            out_img[i, :, :] = band_clipped.astype(np.uint8)
+
+    return out_img
+
+
+def readTif(img_file_path, bands=3):
+    """
+    读取栅格数据，将其转换成对应数组
+    img_file_path: 栅格数据路径
+    :return: 返回投影，几何信息，和转换后的数组
+    """
+    dataset = gdal.Open(img_file_path)  # 读取栅格数据
+    # 判断是否读取到数据
+    if dataset is None:
+        raise FileNotFoundError(f"Unable to open {img_file_path}")
+    projection = dataset.GetProjection()  # 投影
+    geotrans = dataset.GetGeoTransform()  # 几何信息
+    im_width = dataset.RasterXSize  # 栅格矩阵的列数
+    im_height = dataset.RasterYSize  # 栅格矩阵的行数
+    im_bands = dataset.RasterCount  # 波段数
+    # print(im_bands)
+    # 直接读取dataset
+    img_array = dataset.ReadAsArray()
+    if img_array is None:
+        raise ValueError(f"ReadAsArray failed for {img_file_path}")
+    # 归一化
+    if im_bands == 1:
+        img_array = np.tile(img_array, (3, 1, 1))
+    if bands == 3 and im_bands >= 3:
+        img_array = img_array[:3, :, :].copy()  # 取R G B三个波段
+        im_bands = 3
+    elif im_bands >= 4 and bands == 4:
+        img_array = img_array[:4, :, :].copy()
+        im_bands = 4
+
+    # --- 【关键修改】使用 2% 拉伸替代 Min-Max ---
+    # 这一步能显著增强金属目标的 Intensity 特征
+    # img = normalize_percentile(img_array)
+    '''校正后处理'''
+    imgScale = (img_array - np.min(img_array)) / (np.max(img_array) - np.min(img_array))
+
+    img = np.round(imgScale * 255).astype(np.uint8)
+    # # TIS GIU 使用
+    img = np.transpose(img, (1, 2, 0))
+    # img = histEqualize(img)
+    return im_width, im_height, im_bands, projection, geotrans, img
+
 
 # Get orientation exif tag
 for orientation in ExifTags.TAGS.keys():
@@ -87,7 +198,7 @@ def exif_transpose(image):
             5: Image.TRANSPOSE,
             6: Image.ROTATE_270,
             7: Image.TRANSVERSE,
-            8: Image.ROTATE_90,}.get(orientation)
+            8: Image.ROTATE_90, }.get(orientation)
         if method is not None:
             image = image.transpose(method)
             del exif[0x0112]
@@ -141,7 +252,6 @@ def create_dataloader(path,
                   sampler=sampler,
                   pin_memory=True,
                   collate_fn=LoadImagesAndLabels.collate_fn4 if quad else LoadImagesAndLabels.collate_fn), dataset
-
 
 
 class InfiniteDataLoader(dataloader.DataLoader):
@@ -426,6 +536,7 @@ class LoadImagesAndLabels(Dataset):
         self.stride = stride
         self.path = path
         self.albumentations = Albumentations() if augment else None
+        self.mode = "tif"
 
         try:
             f = []  # image files
@@ -475,7 +586,8 @@ class LoadImagesAndLabels(Dataset):
         self.im_files = list(cache.keys())  # update
         self.label_files = img2label_paths(cache.keys())  # update
         n = len(shapes)  # number of images
-        bi = np.floor(np.arange(n) / batch_size).astype(np.int)  # batch index
+        # bi = np.floor(np.arange(n) / batch_size).astype(np.int)  # batch index
+        bi = np.floor(np.arange(n) / batch_size).astype(int)
         nb = bi[-1] + 1  # number of batches
         self.batch = bi  # batch index of image
         self.n = n
@@ -517,7 +629,8 @@ class LoadImagesAndLabels(Dataset):
                 elif mini > 1:
                     shapes[i] = [1, 1 / mini]
 
-            self.batch_shapes = np.ceil(np.array(shapes) * img_size / stride + pad).astype(np.int) * stride
+            # self.batch_shapes = np.ceil(np.array(shapes) * img_size / stride + pad).astype(np.int) * stride
+            self.batch_shapes = np.ceil(np.array(shapes) * img_size / stride + pad).astype(np.int64) * stride
 
         # Cache images into RAM/disk for faster training (WARNING: large datasets may exceed system resources)
         self.ims = [None] * n
@@ -576,7 +689,7 @@ class LoadImagesAndLabels(Dataset):
             LOGGER.warning(f'{prefix}WARNING: Cache directory {path.parent} is not writeable: {e}')  # not writeable
         return x
 
-    #四通道修改
+    # 四通道修改
     # def cache_labels(self, path=Path('./labels.cache'), prefix=''):
     #     # Cache dataset labels, check images and read shapes
     #     x = {}  # dict
@@ -645,7 +758,7 @@ class LoadImagesAndLabels(Dataset):
     def __iter__(self):
         self.count = -1
         print('ran dataset iter')
-        #self.shuffled_vector = np.random.permutation(self.nF) if self.augment else np.arange(self.nF)
+        # self.shuffled_vector = np.random.permutation(self.nF) if self.augment else np.arange(self.nF)
         return self
 
     def __getitem__(self, index):
@@ -726,13 +839,13 @@ class LoadImagesAndLabels(Dataset):
         # Loads 1 image from dataset index 'i', returns (im, original hw, resized hw)
         im, f, fn = self.ims[i], self.im_files[i], self.npy_files[i],
         if im is None:  # not cached in RAM
-            if fn.exists():  # load npy
+            if fn.exists() and self.mode == "npy":  # load npy
                 im = np.load(fn)
             else:  # read image
                 # im = cv2.imread(f)  # BGR
 
                 # path = self.im_files[i]
-                im_width, im_height, im_bands, projection, geotrans, im = readTif(f)
+                im = read_image(f, "tif")
 
                 assert im is not None, f'Image Not Found {f}'
 
@@ -746,7 +859,7 @@ class LoadImagesAndLabels(Dataset):
         else:
             return self.ims[i], self.im_hw0[i], self.im_hw[i]  # im, hw_original, hw_resized
 
-    #四通道修改
+    # 四通道修改
     # def load_image(self, index):
     #     # loads 1 image from dataset, returns img, original hw, resized hw
     #     img = self.imgs[index]
@@ -1025,9 +1138,15 @@ def verify_image_label(args):
         # im.verify()  # PIL verify
         # shape = exif_size(im)  # image size
 
-        im_width, im_height, im_bands, projection, geotrans, im = readTif(im_file)#四通道修改
-        shape = im.shape
-        segments = []  #instance segments
+        ''' 更改读取方式'''
+        if im_file.lower().endswith(".npy"):
+            im = read_image(im_file, 'npy')
+        elif im_file.lower().endswith("tif"):
+            im = read_image(im_file, 'tif')
+        else:
+            im = Image.open(im_file)
+        # shape = exif_size(im)  # image size
+        shape = (im.shape[1], im.shape[0])  # hw
 
         # assert (shape[0] > 9) & (shape[1] > 9), f'image size {shape} <10 pixels'
         # assert im.format.lower() in IMG_FORMATS, f'invalid image format {im.format}'
